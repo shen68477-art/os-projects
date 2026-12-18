@@ -373,26 +373,71 @@ static uint
 bmap(struct inode *ip, uint bn)
 {
   uint addr, *a;
+  uint first, second;  // NEW
   struct buf *bp;
 
+  // Direct blocks
   if(bn < NDIRECT){
     if((addr = ip->addrs[bn]) == 0)
       ip->addrs[bn] = addr = balloc(ip->dev);
     return addr;
   }
+
   bn -= NDIRECT;
 
+  // Single indirect blocks
   if(bn < NINDIRECT){
     // Load indirect block, allocating if necessary.
     if((addr = ip->addrs[NDIRECT]) == 0)
       ip->addrs[NDIRECT] = addr = balloc(ip->dev);
+
     bp = bread(ip->dev, addr);
     a = (uint*)bp->data;
+
     if((addr = a[bn]) == 0){
       a[bn] = addr = balloc(ip->dev);
       log_write(bp);
     }
+
     brelse(bp);
+    return addr;
+  }
+
+  // NEW: Double indirect blocks
+  bn -= NINDIRECT;
+
+  if(bn < NDOUBLEINDIRECT){
+
+    first = bn / NINDIRECT;
+    second = bn % NINDIRECT;
+
+    // Load the outer indirect block.
+    if((addr = ip->addrs[NDIRECT+1]) == 0)
+      ip->addrs[NDIRECT+1] = addr = balloc(ip->dev);
+
+    bp = bread(ip->dev, addr);
+    a = (uint*)bp->data;
+
+    // Load or allocate the inner indirect block.
+    if((addr = a[first]) == 0){
+      a[first] = addr = balloc(ip->dev);
+      log_write(bp);
+    }
+
+    brelse(bp);
+
+    // Read the inner indirect block.
+    bp = bread(ip->dev, addr);
+    a = (uint*)bp->data;
+
+    // Load or allocate the actual data block.
+    if((addr = a[second]) == 0){
+      a[second] = addr = balloc(ip->dev);
+      log_write(bp);
+    }
+
+    brelse(bp);
+
     return addr;
   }
 
@@ -408,9 +453,11 @@ static void
 itrunc(struct inode *ip)
 {
   int i, j;
-  struct buf *bp;
-  uint *a;
 
+  struct buf *bp, *bp2;  // Modified
+  uint *a, *a2;          // Modified
+
+  // Free direct blocks.
   for(i = 0; i < NDIRECT; i++){
     if(ip->addrs[i]){
       bfree(ip->dev, ip->addrs[i]);
@@ -418,22 +465,65 @@ itrunc(struct inode *ip)
     }
   }
 
+  // Free single indirect blocks.
   if(ip->addrs[NDIRECT]){
+
     bp = bread(ip->dev, ip->addrs[NDIRECT]);
     a = (uint*)bp->data;
+
     for(j = 0; j < NINDIRECT; j++){
       if(a[j])
         bfree(ip->dev, a[j]);
     }
+
     brelse(bp);
+
     bfree(ip->dev, ip->addrs[NDIRECT]);
+
     ip->addrs[NDIRECT] = 0;
   }
 
+  // NEW: Free double indirect blocks.
+  if(ip->addrs[NDIRECT+1]){
+
+    // Read the outer indirect block.
+    bp = bread(ip->dev, ip->addrs[NDIRECT+1]);
+    a = (uint*)bp->data;
+
+    // Traverse all inner indirect blocks.
+    for(i = 0; i < NINDIRECT; i++){
+
+      if(a[i]){
+
+        // Read an inner indirect block.
+        bp2 = bread(ip->dev, a[i]);
+        a2 = (uint*)bp2->data;
+
+        // Free all data blocks.
+        for(j = 0; j < NINDIRECT; j++){
+          if(a2[j])
+            bfree(ip->dev, a2[j]);
+        }
+
+        brelse(bp2);
+
+        // Free the inner indirect block.
+        bfree(ip->dev, a[i]);
+      }
+    }
+
+    brelse(bp);
+
+    // Free the outer indirect block.
+    bfree(ip->dev, ip->addrs[NDIRECT+1]);
+
+    ip->addrs[NDIRECT+1] = 0;
+  }
+
   ip->size = 0;
+
   iupdate(ip);
 }
-
 // Copy stat information from inode.
 // Caller must hold ip->lock.
 void
